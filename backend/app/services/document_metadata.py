@@ -13,7 +13,12 @@ _SENTENCE_END = re.compile(r"[。.!?！？；;][”’\"'）】》〉)\]]*$")
 
 
 def document_paragraphs(text: str) -> list[str]:
-    return [line for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if line.strip()]
+    return [text[start:end] for start, end in document_paragraph_ranges(text)]
+
+
+def document_paragraph_ranges(text: str) -> list[tuple[int, int]]:
+    """Select the existing nonblank lines in original-text code points."""
+    return [match.span() for match in re.finditer(r"[^\r\n]+", text) if match.group().strip()]
 
 
 def comparable_text(text: str) -> str:

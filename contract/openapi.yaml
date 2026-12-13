@@ -351,6 +351,68 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/detections/{detectionId}/paragraphs/{paragraphId}/evidence:
+    post:
+      tags: [detection]
+      summary: Read writing observations for a saved detection paragraph
+      description: >
+        Calculates observations on demand from the current session's saved text.
+        Does not rerun detection or the Evidence Router, debit quota, or write a result.
+      operationId: getParagraphEvidence
+      security:
+        - BearerAuth: []
+        - AccessTokenCookie: []
+      parameters:
+        - name: detectionId
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: paragraphId
+          in: path
+          required: true
+          description: The paragraph id from the saved result.sentences list.
+          schema:
+            type: string
+            pattern: '^para-(?:0|[1-9][0-9]{0,4})$'
+      responses:
+        '200':
+          description: Paragraph observations or a status explaining why they are incomplete or unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParagraphEvidenceResult'
+        '400':
+          description: Session and API key credentials supplied together
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid session credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: API key access is not supported
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Detection does not exist or is not owned by this account or guest session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Invalid path parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/v1/scan/detect:
     post:
       tags: [scan]
@@ -1697,6 +1759,10 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
+    AccessTokenCookie:
+      type: apiKey
+      in: cookie
+      name: aid_access_token
     GuestRefreshCookie:
       type: apiKey
       in: cookie
@@ -3350,6 +3416,130 @@ components:
                 expressions: {maxItems: 0}
               not:
                 required: [matches]
+    ParagraphEvidenceResult:
+      type: object
+      additionalProperties: false
+      required:
+        - detectionId
+        - paragraphId
+        - sourceRange
+        - status
+        - route
+        - featureSchemaVersion
+        - comparisonRuleVersion
+        - reasons
+        - observations
+      properties:
+        detectionId:
+          type: integer
+          minimum: 1
+        paragraphId:
+          type: string
+        sourceRange:
+          description: Original paragraph range as 0-based half-open Unicode code points in the saved full text. Null when the source cannot be verified.
+          anyOf:
+            - $ref: '#/components/schemas/EvidenceOffset'
+            - type: object
+              nullable: true
+              enum: [null]
+        status:
+          type: string
+          enum: [complete, partial, unavailable, failed]
+        route:
+          anyOf:
+            - $ref: '#/components/schemas/ParagraphEvidenceRoute'
+            - type: object
+              nullable: true
+              enum: [null]
+        featureSchemaVersion:
+          type: integer
+          enum: [1]
+        comparisonRuleVersion:
+          type: string
+          nullable: true
+          enum: [null]
+        reasons:
+          type: array
+          items:
+            type: string
+        observations:
+          type: array
+          items:
+            $ref: '#/components/schemas/ParagraphEvidenceObservation'
+    ParagraphEvidenceRoute:
+      type: object
+      additionalProperties: false
+      required: [language, domain, source]
+      properties:
+        language:
+          type: string
+          enum: [ar, de, en, es, fr, pt, ru, zh]
+        domain:
+          type: string
+          enum: [academic, news, novel, seo, webtext, wiki]
+        source:
+          type: string
+          enum: [document]
+    ParagraphEvidenceObservation:
+      type: object
+      additionalProperties: false
+      required: [dimension, metric, value, unit, basis, reference, direction, mainResultRelation, reasons]
+      properties:
+        dimension:
+          type: string
+          enum: [rhythm, phrase_template]
+        metric:
+          type: string
+          enum: [sentence_length_median, repeated_phrase]
+        value:
+          type: number
+          minimum: 0
+          nullable: true
+          description: Zero is a measured value. Null means the observation could not be computed.
+        unit:
+          type: string
+          enum: [effective_han_characters, words, occurrences]
+        basis:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [scope, sentenceCount]
+              properties:
+                scope:
+                  type: string
+                  enum: [paragraph]
+                sentenceCount:
+                  type: integer
+                  minimum: 0
+                  nullable: true
+            - type: object
+              additionalProperties: false
+              required: [scope, offsets]
+              properties:
+                scope:
+                  type: string
+                  enum: [spans]
+                offsets:
+                  type: array
+                  description: Capped repeat examples as 0-based half-open Unicode code point intervals relative to sourceRange.start.
+                  items:
+                    $ref: '#/components/schemas/EvidenceOffset'
+        reference:
+          type: object
+          nullable: true
+          enum: [null]
+        direction:
+          type: string
+          nullable: true
+          enum: [null]
+        mainResultRelation:
+          type: string
+          nullable: true
+          enum: [null]
+        reasons:
+          type: array
+          items:
+            type: string
     EvidenceResult:
       additionalProperties: false
       properties:

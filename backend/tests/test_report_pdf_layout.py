@@ -38,7 +38,7 @@ def compact(value):
 
 
 def without_page_furniture(text):
-    return re.sub(r"RepreGuard\n[^\n]*\n(?:第 \d+ 页|Page \d+)\n", "", text)
+    return re.sub(r"RepreGuard\n[^\n]*[ \n](?:第 \d+ 页|Page \d+)\n", "", text)
 
 
 @pytest.mark.parametrize("locale,label", [("zh-CN", "AI 生成可能性: 13%"), ("en-US", "AI generation likelihood: 13%")])
