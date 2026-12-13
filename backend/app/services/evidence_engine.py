@@ -14,6 +14,7 @@ import zipfile
 from bisect import bisect_left, bisect_right
 from itertools import product
 from pathlib import Path
+from statistics import median
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -446,6 +447,7 @@ class EvidenceEngine:
         self.reference_extents: dict[tuple[str, str], tuple[float, float]] = {}
         self.timeout_seconds = 0.0
         self._task: asyncio.Task | None = None
+        self._paragraph_task: asyncio.Task | None = None
         self.lexicon_matcher: LexiconMatcher | None = None
         try:
             timeout = float(timeout_seconds)
@@ -453,6 +455,7 @@ class EvidenceEngine:
         except (TypeError, ValueError, OverflowError):
             self.reason = "invalid_evidence_config"
             return
+        self.timeout_seconds = timeout
         if not bundle_path or not _sha(bundle_sha256):
             self.reason = "invalid_evidence_config"
             return
@@ -508,7 +511,6 @@ class EvidenceEngine:
         self.reference_extents = reference_extents
         self.router_artifact_sha256 = router_sha
         self.artifact_version = bundle_sha256
-        self.timeout_seconds = timeout
         self.status = "ready"
 
     async def run(
@@ -625,12 +627,101 @@ class EvidenceEngine:
     def _release_task(self, task: asyncio.Task) -> None:
         if self._task is task:
             self._task = None
+        if self._paragraph_task is task:
+            self._paragraph_task = None
         if not task.cancelled():
             task.exception()
 
     async def drain(self) -> None:
-        if self._task is not None:
-            await asyncio.shield(self._task)
+        await asyncio.gather(*(
+            asyncio.shield(task)
+            for task in (self._task, self._paragraph_task)
+            if task is not None
+        ))
+
+    async def run_paragraph(self, text: str, *, language: str) -> dict:
+        """Use a separate bounded slot for local observations from a saved route."""
+        failure = {"status": "failed", "observations": []}
+        if not self.timeout_seconds:
+            return {**failure, "reasons": ["feature_extraction_failed", "invalid_evidence_config"]}
+        if self._paragraph_task is not None and not self._paragraph_task.done():
+            return {**failure, "reasons": ["busy"]}
+        # The worker keeps its slot until it exits even if the caller cancels or times out.
+        task = asyncio.create_task(asyncio.to_thread(self._analyze_paragraph, text, language))
+        self._paragraph_task = task
+        task.add_done_callback(self._release_task)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=self.timeout_seconds)
+        except asyncio.TimeoutError:
+            return {**failure, "reasons": ["timeout"]}
+        except Exception:
+            return {**failure, "reasons": ["feature_extraction_failed"]}
+
+    def _analyze_paragraph(self, text: str, language: str) -> dict:
+        from app.services import evidence_features
+
+        no_comparison = {"reference": None, "direction": None, "mainResultRelation": None}
+        profile = evidence_features.resolve_language_profile(language)
+        sentence_count = None
+        sentence_value = None
+        sentence_reasons = []
+        try:
+            lengths = evidence_features.paragraph_sentence_lengths(text, language)
+            sentence_count = len(lengths)
+            if lengths:
+                sentence_value = median(lengths)
+            else:
+                sentence_reasons.append("insufficient_observations")
+        except Exception:
+            sentence_reasons.append("feature_extraction_failed")
+        rhythm = {
+            **no_comparison,
+            "dimension": "rhythm",
+            "metric": "sentence_length_median",
+            "value": sentence_value,
+            "unit": "effective_han_characters" if profile.uses_han_units else "words",
+            "basis": {"scope": "paragraph", "sentenceCount": sentence_count},
+            "reasons": sentence_reasons,
+        }
+
+        phrases = None
+        phrase_reasons = []
+        try:
+            phrases = evidence_features.extract_repeated_phrase_observations(text, language)
+            if phrases is None:
+                phrase_reasons.append("insufficient_observations")
+        except Exception:
+            phrase_reasons.append("feature_extraction_failed")
+        phrase_observations = [
+            {
+                **no_comparison,
+                "dimension": "phrase_template",
+                "metric": "repeated_phrase",
+                "value": phrase["count"],
+                "unit": "occurrences",
+                "basis": {"scope": "spans", "offsets": phrase["offsets"]},
+                "reasons": phrase_reasons,
+            }
+            for phrase in phrases or [{"count": 0 if phrases == [] else None, "offsets": []}]
+        ]
+
+        item_reasons = set(sentence_reasons + phrase_reasons)
+        usable = (sentence_value is not None) + (phrases is not None)
+        if usable == 2:
+            state = "complete"
+        elif usable == 1:
+            state = "partial"
+        elif "feature_extraction_failed" in item_reasons:
+            state = "failed"
+        else:
+            state = "unavailable"
+        reasons = ["no_applicable_reference"] if usable or "insufficient_observations" in item_reasons else []
+        reasons.extend(sorted(item_reasons))
+        return {
+            "status": state,
+            "reasons": reasons,
+            "observations": [rhythm, *phrase_observations],
+        }
 
     def _empty_result(self, reason: str | None) -> dict:
         return {

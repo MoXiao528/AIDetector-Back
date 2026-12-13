@@ -4,10 +4,10 @@ import json
 from datetime import datetime
 from html import escape
 from math import ceil, exp
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Header, HTTPException, Path, Query, Request, status
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import get_settings
@@ -31,10 +31,13 @@ from app.schemas import (
     SentenceAnalysis,
 )
 from app.schemas.detection import DetectionItem, DetectionPreflightRequest, DetectionPreflightResponse
+from app.schemas.evidence import ParagraphEvidenceResult, validate_evidence_snapshot
 from app.schemas.history import Analysis, Citation as HistoryCitation, Sentence as HistorySentence, Summary, project_document_analysis
 from app.services import token_chunker
-from app.services.document_metadata import paragraph_highlight_html
+from app.services.document_metadata import document_paragraph_ranges, paragraph_highlight_html
+from app.services.document_metadata import document_paragraphs as _split_paragraphs
 from app.services.detection_service import DetectionService
+from app.services.history_service import HistoryService
 from app.services.quota_service import (
     DetectionActorBusyError,
     DetectionRequestInProgressError,
@@ -125,13 +128,6 @@ def _score_to_display_probability(score: float, threshold: float, score_type: st
     if ratio_to_threshold >= 0.5:
         return 0.34 + ((ratio_to_threshold - 0.5) / 0.5) * 0.32
     return (ratio_to_threshold / 0.5) * 0.33
-
-
-def _split_paragraphs(text: str) -> list[str]:
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    if not normalized.strip():
-        return []
-    return [segment for segment in normalized.split("\n") if segment.strip()]
 
 
 def _count_visible_chars(text: str) -> int:
@@ -924,6 +920,90 @@ async def detect(
         operation="detect",
         request=request,
     )
+
+
+def _paragraph_evidence_range(
+    text: str, editor_html: str | None, analysis: Any, paragraph_id: str
+) -> tuple[int, int] | None:
+    ranges = document_paragraph_ranges(text)
+    index = int(paragraph_id.removeprefix("para-"))
+    if index >= len(ranges):
+        return None
+    try:
+        segments = project_document_analysis(analysis, text, editor_html).sentences
+    except ValueError:
+        return None
+    if len(segments) != len(ranges):
+        return None
+
+    start, end = ranges[index]
+    segment = segments[index]
+    if (
+        segment.id == paragraph_id
+        and sum(item.id == paragraph_id for item in segments) == 1
+        and segment.start_paragraph == segment.end_paragraph == index + 1
+        and segment.raw == segment.text == text[start:end]
+        and segment.type != "metadata"
+    ):
+        return start, end
+    return None
+
+
+@router.post(
+    "/{detection_id}/paragraphs/{paragraph_id}/evidence",
+    response_model=ParagraphEvidenceResult,
+    summary="Compute observations for one paragraph of an owned detection",
+    responses={code: {"model": ErrorResponse} for code in (400, 401, 403, 404, 422)},
+)
+async def paragraph_evidence(
+    detection_id: Annotated[int, Path(gt=0)],
+    paragraph_id: Annotated[str, Path(pattern=r"^para-(?:0|[1-9][0-9]{0,4})$")],
+    db: SessionDep,
+    current_actor: CurrentActorDep,
+    request: Request,
+) -> dict[str, Any]:
+    guest_id = current_actor.actor_id if current_actor.actor_type == "guest" else None
+    user_id = current_actor.user.id if current_actor.user is not None else None
+    with db:
+        detection = HistoryService(db, guest_id=guest_id).get_history(user_id, detection_id)
+        if detection is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "HISTORY_NOT_FOUND", "message": "History record not found.", "detail": None},
+            )
+        text, editor_html, meta = detection.input_text, detection.editor_html, detection.meta_json
+
+    response: dict[str, Any] = {
+        "detectionId": detection_id,
+        "paragraphId": paragraph_id,
+        "sourceRange": None,
+        "status": "unavailable",
+        "route": None,
+        "featureSchemaVersion": 1,
+        "comparisonRuleVersion": None,
+        "reasons": ["source_unavailable"],
+        "observations": [],
+    }
+    if not isinstance(meta, dict) or meta.get("method") != "repre_guard_v1":
+        return response
+    source = _paragraph_evidence_range(text, editor_html, meta.get("analysis"), paragraph_id)
+    if source is None:
+        return response
+
+    start, end = source
+    response["sourceRange"] = {"start": start, "end": end}
+    snapshot = validate_evidence_snapshot(meta.get("evidence"))
+    if snapshot is None or snapshot.route is None:
+        response["reasons"] = ["route_unavailable", *(snapshot.quality.reasons if snapshot else [])]
+        return response
+    route = snapshot.route
+    response["route"] = {"language": route.language, "domain": route.domain, "source": "document"}
+    engine = getattr(request.app.state, "evidence_engine", None)
+    if engine is None:
+        response.update(status="failed", reasons=["feature_extraction_failed"])
+        return response
+    response.update(await engine.run_paragraph(text[start:end], language=route.language))
+    return response
 
 
 @scan_router.post(

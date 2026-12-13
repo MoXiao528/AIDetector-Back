@@ -1,8 +1,9 @@
 """Frozen Evidence V1 feature extraction, migrated from research src/features.py.
 
 Source: AIDetector-evidence-research at 074fe307108d3ba3e3826062be836800cbd61ec3.
-Extraction algorithms and language resources are unchanged. The JSON normalizer
-below adapts build_detectrl_x_features.normalize_features without importing Arrow.
+The whole-document extraction algorithms and language resources are unchanged.
+The JSON normalizer adapts build_detectrl_x_features.normalize_features without
+importing Arrow.
 """
 
 from __future__ import annotations
@@ -925,6 +926,94 @@ def effective_length(text: str, language: str) -> int:
     )
 
 
+def effective_sentence_lengths(sentences: Sequence[str], language: str) -> list[int]:
+    lengths = [effective_length(sentence, language) for sentence in sentences]
+    return [length for length in lengths if length > 0]
+
+
+_PARAGRAPH_ZH_PERIOD_SCAN_RE = re.compile(
+    "|".join((
+        URL_RE.pattern,
+        # Unlike the global cleaner, protect DOIs directly adjacent to Han characters.
+        r"(?<!\d)" + DOI_RE.pattern.removeprefix(r"\b"),
+        INLINE_CITATION_RE.pattern,
+        r"(?P<existing>[。！？!?])",
+        r"(?P<period>\.)",
+    )),
+    re.IGNORECASE,
+)
+_PARAGRAPH_ZH_BIBLIOGRAPHY_RE = re.compile(
+    r"\[(?:J|M|D|C|N|R|S|P|EB|DB)(?:/OL)?\]|出版社[^。!?！？]{0,40}(?:19|20)\d{2}"
+    rf"|^(?:\[\d+\]\s*)?{ZH_CHAR_RE.pattern}{{2,4}}\.\s*[^。！？!?.]+\.\s*(?:19|20)\d{{2}}(?=[,.(]|\s*$)",
+    re.IGNORECASE,
+)
+_PARAGRAPH_ZH_LIST_RE = re.compile(r"[\[(]?\s*[一二三四五六七八九十百]+\s*[\])]?")
+_PARAGRAPH_ZH_UNIT = r"(?:[mkμ]?g|[μm]?[lL]|[cmkμ]?m|mmHg|[μm]?s|min|h|d|[μm]?mol|[kM]?Pa|[kM]?Hz)"
+_PARAGRAPH_ZH_UNIT_RE = re.compile(
+    rf"\d\s*(?:[%‰]|°[CF]?|{_PARAGRAPH_ZH_UNIT}(?:/{_PARAGRAPH_ZH_UNIT})?(?:\^?[−-]\d+)?)$"
+)
+_PARAGRAPH_ZH_NEXT_RE = re.compile(rf"[“‘「『《〈\"']*(?:\d{{4}}\s*年)?{ZH_CHAR_RE.pattern}")
+_PARAGRAPH_ZH_CLOSERS = "”’»›)]}】》」』〕〉\"'"
+
+
+def _paragraph_zh_period_ends(text: str) -> list[int]:
+    """Return additional sentence ends as exclusive code-point offsets in the source."""
+    if "." not in text:
+        return []
+    normalized, source_spans = _normalize_with_offsets(text)
+    content_end = _reference_start_offset(normalized)
+    ends = []
+    offset = 0
+    for line in normalized[:content_end].splitlines(keepends=True):
+        if not _PARAGRAPH_ZH_BIBLIOGRAPHY_RE.search(line):
+            sentence_start = 0
+            for match in _PARAGRAPH_ZH_PERIOD_SCAN_RE.finditer(line):
+                if match.lastgroup == "existing":
+                    sentence_start = match.end()
+                    continue
+                dot = match.start()
+                if match.lastgroup != "period" or dot <= sentence_start:
+                    continue
+                raw_start, raw_end = source_spans[offset + dot]
+                if text[raw_start:raw_end] != "." or line[dot - 1] in ".…":
+                    continue
+                if line[dot - 1].isdecimal() and line[dot + 1:dot + 2].isdecimal():
+                    continue
+
+                end = dot + 1
+                while end < len(line) and line[end] in _PARAGRAPH_ZH_CLOSERS:
+                    end += 1
+                next_start = end
+                while next_start < len(line) and line[next_start].isspace():
+                    next_start += 1
+                if not _PARAGRAPH_ZH_NEXT_RE.match(line, next_start):
+                    continue
+
+                left = line[sentence_start:dot].rstrip()
+                if not ZH_CHAR_RE.search(left) or _PARAGRAPH_ZH_LIST_RE.fullmatch(left.strip()):
+                    continue
+                # shortcut: unfamiliar Latin endings or ambiguous digit-to-digit dots stay joined until covered by explicit cases.
+                if (
+                    ZH_CHAR_RE.fullmatch(left[-1])
+                    or left[-1] in _PARAGRAPH_ZH_CLOSERS
+                    or _PARAGRAPH_ZH_UNIT_RE.search(left)
+                ):
+                    ends.append(source_spans[offset + end - 1][1])
+                    sentence_start = end
+        offset += len(line)
+    return ends
+
+
+def paragraph_sentence_lengths(text: str, language: str) -> list[int]:
+    """Count effective writing units without treating cleanup placeholders as words."""
+    if language == "zh" and (ends := _paragraph_zh_period_ends(text)):
+        # Add boundaries to the counting copy only, after the mapped source slices.
+        text = "。".join(text[start:end] for start, end in zip([0, *ends], [*ends, len(text)]))
+    cleaned = clean_for_analysis(text)
+    prose = re.sub(r"<(?:URL|DOI|CIT|NUM)>", " ", cleaned.text)
+    return effective_sentence_lengths(split_sentences(prose, language), language)
+
+
 def length_band(length: int, language: str) -> str:
     profile = resolve_language_profile(language)
     minimum, short_maximum, medium_maximum, long_maximum = profile.length_breaks
@@ -1178,6 +1267,30 @@ def _pattern_items(
     ]
 
 
+def _phrase_groups(
+    tokens: Sequence[tuple[str, int, int, int]], n: int
+) -> dict[tuple[str, ...], list[tuple[int, int]]]:
+    groups: dict[tuple[str, ...], list[tuple[int, int]]] = {}
+    for index in range(len(tokens) - n + 1):
+        window = tokens[index : index + n]
+        if len({item[3] for item in window}) == 1:
+            key = tuple(item[0] for item in window)
+            groups.setdefault(key, []).append((window[0][1], window[-1][2]))
+    return groups
+
+
+def extract_repeated_phrase_observations(
+    text: str, language: str
+) -> list[dict[str, object]] | None:
+    """Return None when no eligible phrase window exists, [] when none repeats."""
+    profile = resolve_language_profile(language)
+    normalized, raw_spans = _normalize_with_offsets(text)
+    excluded = _pattern_excluded_ranges(text, normalized, raw_spans)
+    tokens = _visible_token_spans(normalized, raw_spans, language, excluded)
+    groups = _phrase_groups(tokens, profile.repeat_ngram_size)
+    return _pattern_items(groups, PATTERN_ITEM_LIMIT) if groups else None
+
+
 def extract_document_patterns(
     text: str,
     language: str,
@@ -1192,14 +1305,7 @@ def extract_document_patterns(
     for token, start, end, _ in tokens:
         token_groups.setdefault(token, []).append((start, end))
 
-    phrase_groups: dict[str | tuple[str, ...], list[tuple[int, int]]] = {}
-    n = profile.repeat_ngram_size
-    for index in range(len(tokens) - n + 1):
-        window = tokens[index : index + n]
-        if len({item[3] for item in window}) != 1:
-            continue
-        key = tuple(item[0] for item in window)
-        phrase_groups.setdefault(key, []).append((window[0][1], window[-1][2]))
+    phrase_groups = _phrase_groups(tokens, profile.repeat_ngram_size)
 
     start_groups: dict[str | tuple[str, ...], list[tuple[int, int]]] = {}
     token_index = 0
@@ -1274,8 +1380,7 @@ def extract_document_features(
     paragraphs = split_paragraphs(cleaned.text)
     unit_length = len(chars) if profile.uses_han_units else len(tokens)
     band = length_band(unit_length, language)
-    sentence_lengths = [effective_length(sentence, language) for sentence in sentences]
-    sentence_lengths = [value for value in sentence_lengths if value > 0]
+    sentence_lengths = effective_sentence_lengths(sentences, language)
     paragraph_lengths = [
         effective_length(paragraph, language) for paragraph in paragraphs
     ]

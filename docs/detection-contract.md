@@ -696,12 +696,26 @@ Bundle 冻结的 `descriptive_percentiles_only_no_direction_or_product_relation`
 
 词库固定抽查中，人类与 AI 文本各 60 篇，两个组都是 60/60 命中。命中仅作描述性用词参考，主分数、配额、22 项指标、覆盖率和特征版本不随表达变化。词库保留 `production_eligible=false` 和原用途限制，本次仅用于本地集成与测试。
 
+### 按需读取段落写作观察
+
+`POST /api/v1/detections/{detectionId}/paragraphs/{paragraphId}/evidence` 从本次检测保存的原文计算选中显示段的观察。请求没有正文，也无需 `Idempotency-Key`。会员使用 Bearer 或 `aid_access_token`，游客使用活动会话的 Bearer。接口仅查当前身份的记录，检测不存在或不归该身份所有时均返回 `404 HISTORY_NOT_FOUND`。API key 不支持此入口。
+
+`detectionId` 是本次不可变检测文本快照的标识。`paragraphId` 取自同次检测的 `result.sentences[].id`。服务端按已存原文和非空行序号核对显示段，保留原文中的行首尾空白。重复文字按各自的编号和位置定位。检测生成的旧记录只要仍逐行对应、段标识与原文一致，也可读取正文段的观察。标题、署名等元信息、旧版合并段或无法核对的段返回 `unavailable / source_unavailable`。
+
+- `sourceRange` 是保存原文中的段落区间。`basis.offsets` 是相对该段起点的区间。两者均为从 0 开始的 Unicode 码点半开区间 `[start,end)`。高亮时先加 `sourceRange.start` 换算成全文码点，再在界面切片时转成 UTF-16 索引。
+- `route` 只取同次保存的可信全文语言和领域，标为 `source: document`。当前段的长度和观察从段内重新计算。缺少可信路由时返回 `unavailable / route_unavailable`，可以附带已保存的路由失败原因。
+- `observations` 包含有效句长中位数和重复短语观察。句长使用整段依据，以有效汉字或词计量。每组重复短语报告完整出现次数和有限的原文位置。有合规统计窗口且未发现重复时，返回一次 `value: 0` 和空位置。无合规窗口或单项提取失败时，用 `null` 和该项的原因说明。
+- 中文段落句长会在原文上补认明确的半角句末。数字之间的点、缩写以及难以和书目或标识符区分的点按原规则处理。该观察沿用有效汉字计数，比较需要与分句口径匹配的段落参考。
+- 首版暂无适用的段落参考，已计算的结果带 `no_applicable_reference`。每项 `reference`、`direction` 和 `mainResultRelation` 均为 `null`，`comparisonRuleVersion` 同样为 `null`。有效方向须由适用的比较规则支持。同向或反向由有效方向和已有段落标签另行计算。
+
+`complete` 表示两类观察都可用，`partial` 表示仅一类可用。`unavailable` 用于无法定位、无可信路由，或两项均因观察不足而无值。`failed` 用于任务繁忙、超时，或提取异常且两项均无值。单项缺失或失败时保留其他可用观察。段落计算每进程有一个独立槽位，超时或请求取消后，槽位仍占用到计算实际退出。段落接口只回传观察，历史记录与 PDF 继续读取各自已有的全文 Evidence 快照。点击解释不重新切块、评分、调用 Router 或扣减检测配额，也不写入历史。
+
 ### 验证
 
 在仓库根目录、使用现有开发环境执行；普通测试使用合成 Bundle，不依赖研究仓库：
 
 ```powershell
-python -B -m pytest -q -p no:cacheprovider backend/tests/test_evidence_http.py backend/tests/test_evidence_modes.py backend/tests/test_detection_idempotency.py backend/tests/test_evidence_engine.py backend/tests/test_evidence_features.py backend/tests/test_config.py
+python -B -m pytest -q -p no:cacheprovider backend/tests/test_paragraph_evidence.py backend/tests/test_evidence_http.py backend/tests/test_evidence_modes.py backend/tests/test_detection_idempotency.py backend/tests/test_evidence_engine.py backend/tests/test_evidence_features.py backend/tests/test_config.py
 ```
 
 真实产物 smoke 显式设置 `EVIDENCE_TEST_BUNDLE_PATH` 为已验收 Bundle 的绝对路径再运行同一命令；

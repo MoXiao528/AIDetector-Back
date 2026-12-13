@@ -20,6 +20,8 @@ from app.services.evidence_engine import METRICS
 UnitInterval = Annotated[float, Field(ge=0, le=1)]
 Percentile = Annotated[float, Field(ge=0, le=100)]
 NonEmptyText = Annotated[str, Field(min_length=1, pattern=r"\S")]
+EvidenceLanguage = Literal["ar", "de", "en", "es", "fr", "pt", "ru", "zh"]
+EvidenceDomain = Literal["academic", "news", "novel", "seo", "webtext", "wiki"]
 Reason = Literal[
     "invalid_evidence_config",
     "invalid_evidence_bundle",
@@ -87,8 +89,8 @@ class EvidenceConfidence(_EvidenceModel):
 
 
 class EvidenceRoute(_EvidenceModel):
-    language: Literal["ar", "de", "en", "es", "fr", "pt", "ru", "zh"]
-    domain: Literal["academic", "news", "novel", "seo", "webtext", "wiki"]
+    language: EvidenceLanguage
+    domain: EvidenceDomain
     confidence: EvidenceConfidence
     lengthBucket: Literal[
         "below_minimum",
@@ -295,6 +297,49 @@ def validate_evidence_snapshot(value: Any) -> EvidenceResult | None:
         return EvidenceResult.model_validate(value)
     except Exception:
         return None
+
+
+class ParagraphEvidenceRoute(_EvidenceModel):
+    language: EvidenceLanguage
+    domain: EvidenceDomain
+    source: Literal["document"]
+
+
+class ParagraphEvidenceParagraphBasis(_EvidenceModel):
+    scope: Literal["paragraph"]
+    sentenceCount: Annotated[int, Field(ge=0)] | None
+
+
+class ParagraphEvidenceSpanBasis(_EvidenceModel):
+    scope: Literal["spans"]
+    offsets: list[EvidenceOffset]
+
+
+class ParagraphEvidenceObservation(_EvidenceModel):
+    dimension: Literal["rhythm", "phrase_template"]
+    metric: Literal["sentence_length_median", "repeated_phrase"]
+    value: Annotated[float, Field(ge=0)] | None
+    unit: Literal["effective_han_characters", "words", "occurrences"]
+    basis: Annotated[
+        ParagraphEvidenceParagraphBasis | ParagraphEvidenceSpanBasis,
+        Field(discriminator="scope"),
+    ]
+    reference: None
+    direction: None
+    mainResultRelation: None
+    reasons: list[str]
+
+
+class ParagraphEvidenceResult(_EvidenceModel):
+    detectionId: int
+    paragraphId: str
+    sourceRange: EvidenceOffset | None
+    status: Literal["complete", "partial", "unavailable", "failed"]
+    route: ParagraphEvidenceRoute | None
+    featureSchemaVersion: Literal[1]
+    comparisonRuleVersion: None
+    reasons: list[str]
+    observations: list[ParagraphEvidenceObservation]
 
 
 class EvidenceResponseBase(SchemaBase):
